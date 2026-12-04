@@ -22,6 +22,10 @@ IDs are stable; revision IDs are returned when an exact head is included.
 `unified_feed` is not a text-search surface. `refresh_media` is unchanged and
 media retention remains explicitly deferred.
 
+For a resumable channel JSONL export with lossless Discord IDs, see the
+[Discord channel export guide](docs/guides/discord-channel-export.md). The
+public feed is not a channel-specific access grant.
+
 ## Write
 
 Every write goes through `POST /functions/v1/contribute` with
