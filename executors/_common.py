@@ -153,13 +153,18 @@ def _http_get(url: str, headers: dict[str, str], timeout: float = 30.0) -> dict[
     return json.loads(body)  # type: ignore[no-any-return]
 
 
-def _http_post(url: str, headers: dict[str, str], body: bytes) -> dict[str, Any]:
+def _http_post(
+    url: str,
+    headers: dict[str, str],
+    body: bytes,
+    timeout: float = 30.0,
+) -> dict[str, Any]:
     """Perform a POST and return parsed JSON (dict).
 
     Raises *urllib.error.HTTPError* on non-2xx status.
     """
     req = urllib.request.Request(url, data=body, headers=headers, method="POST")
-    with urllib.request.urlopen(req, timeout=30) as resp:
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
         raw = resp.read().decode("utf-8")
     return json.loads(raw)  # type: ignore[no-any-return]
 
@@ -203,6 +208,85 @@ def postgrest_get(
         "Accept": "application/json",
     }
     return _http_get(url, headers, timeout=timeout)
+
+
+def postgrest_rpc(
+    function: str,
+    payload: Mapping[str, Any] | None = None,
+    *,
+    endpoint: str | None = None,
+    anon_key: str | None = None,
+    timeout: float = 30.0,
+) -> Any:
+    """POST a JSON body to a PostgREST RPC (``POST /rest/v1/rpc/<function>``).
+
+    Parameters
+    ----------
+    function:
+        RPC name, e.g. ``"hivemind_public_search"``.
+    payload:
+        JSON body — the function's *named* arguments.
+    endpoint:
+        Base URL override (defaults to :func:`resolve_endpoint`).
+    anon_key:
+        API key override (defaults to :func:`resolve_anon_key`).
+    timeout:
+        Per-request client timeout in seconds.
+
+    Returns the decoded JSON value the function returned (``jsonb`` -> dict).
+
+    Raises *urllib.error.HTTPError* on non-2xx.  PostgREST surfaces a missing
+    function as ``404`` / ``PGRST202`` and a backend statement timeout as
+    ``500`` / SQLSTATE ``57014`` — callers classify with
+    :func:`sqlstate_from_http_error` / :func:`http_error_body` instead of
+    treating every failure as an empty result.
+    """
+    base = (endpoint or resolve_endpoint()).rstrip("/")
+    url = f"{base}/rpc/{function.lstrip('/')}"
+    key = anon_key or resolve_anon_key()
+    headers = {
+        "apikey": key,
+        "Authorization": f"Bearer {key}",
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+    }
+    body = json.dumps(payload or {}).encode("utf-8")
+    return _http_post(url, headers, body, timeout=timeout)
+
+
+_HTTP_ERROR_BODY_ATTR = "_hivemind_http_error_body"
+
+
+def http_error_body(exc: urllib.error.HTTPError, limit: int = 4096) -> str:
+    """Read (and cache) an *HTTPError* response body as text.
+
+    ``HTTPError.read()`` consumes the stream, so a second read yields ``b""``.
+    Caching on the exception keeps repeated classification (missing relation
+    vs statement timeout vs other) honest.
+    """
+    cached = getattr(exc, _HTTP_ERROR_BODY_ATTR, None)
+    if isinstance(cached, str):
+        return cached
+    try:
+        body = exc.read(limit).decode("utf-8", errors="replace")
+    except Exception:  # pragma: no cover - defensive
+        body = ""
+    try:
+        setattr(exc, _HTTP_ERROR_BODY_ATTR, body)
+    except Exception:  # pragma: no cover - defensive
+        pass
+    return body
+
+
+def sqlstate_from_http_error(exc: urllib.error.HTTPError) -> str | None:
+    """Return the Postgres SQLSTATE (or PostgREST ``PGRSTnnn`` code) in the body.
+
+    PostgREST error bodies are ``{"code": "57014", "message": ...}``; ``code``
+    is the SQLSTATE for database errors and a ``PGRST``-prefixed identifier for
+    API-level errors (e.g. ``PGRST202`` = function not found).
+    """
+    match = re.search(r'"code"\s*:\s*"([0-9A-Za-z]{5,})"', http_error_body(exc))
+    return match.group(1) if match else None
 
 
 def edge_post(

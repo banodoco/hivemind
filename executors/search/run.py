@@ -60,18 +60,21 @@ try:
         resolve_anon_key,
         resolve_endpoint,
     )
+    from . import public_rpc
 except ImportError:
     import os as _os
 
     _HERE = _os.path.dirname(_os.path.abspath(__file__))
     _EXECUTORS = _os.path.dirname(_HERE)
     sys.path.insert(0, _EXECUTORS)
+    sys.path.insert(0, _HERE)
     from _common import (  # type: ignore[import-not-found]
         output_json,
         postgrest_get,
         resolve_anon_key,
         resolve_endpoint,
     )
+    import public_rpc  # type: ignore[import-not-found]
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -79,6 +82,11 @@ except ImportError:
 
 # Search hits are leads; the full row is get_item's job.
 _BODY_LIMIT = 400
+
+# The public-search RPC emits ``left(body|content|answer, 280)`` snippets; the
+# executor reuses the same bound so ``truncated`` means the same thing on both
+# engines.
+_RPC_SNIPPET_LIMIT = 280
 
 # Distinctive-token budget for the SQL predicate vs. the client ranker.
 _SQL_TOKEN_CAP = 4
@@ -909,6 +917,135 @@ def _merge_results(
 
 
 # ---------------------------------------------------------------------------
+# Engine: the anon-granted public-search RPC (schema/041, issue banodoco/hivemind#3)
+# ---------------------------------------------------------------------------
+
+# Flags the RPC contract cannot honour.  Refused explicitly rather than
+# silently ignored, so a caller never believes a filter was applied.
+_RPC_UNSUPPORTED = (
+    ("sources", "--sources"),
+    ("author", "--author"),
+    ("thread", "--thread"),
+    ("until", "--until"),
+)
+
+
+def _rpc_kinds(user_kinds: list[str] | None) -> list[str]:
+    """Map ``--kinds`` onto the RPC's coarse vocabulary (message | resource).
+
+    Distillation search was deliberately removed from this executor, so it is
+    never requested from the RPC.  Concrete resource kinds (workflow, article,
+    ...) are applied client-side over the RPC's resource results.
+    """
+
+    if user_kinds is None:
+        return ["message", "resource"]
+    kinds: list[str] = []
+    if "message" in user_kinds:
+        kinds.append("message")
+    if any(kind not in ("message", "distillation") for kind in user_kinds):
+        kinds.append("resource")
+    return kinds
+
+
+def _rpc_hit_kind_wanted(hit_kind: object, user_kinds: list[str]) -> bool:
+    """Client-side kind gate over the RPC's coarse results."""
+
+    kind = str(hit_kind or "")
+    if kind == "message":
+        return "message" in user_kinds
+    if "resource" in user_kinds:
+        return True
+    return kind in {k for k in user_kinds if k not in ("message", "resource", "distillation")}
+
+
+def _rpc_hit(item: dict[str, Any]) -> dict[str, Any]:
+    """Map one RPC result item onto the executor's public search-hit shape."""
+
+    evidence_id = str(item.get("evidence_id") or "")
+    snippet = str(item.get("snippet") or "")
+    return {
+        "kind": item.get("kind"),
+        "source": "rpc",
+        "item_id": evidence_id.rsplit(":", 1)[-1] if evidence_id else None,
+        "title": item.get("title"),
+        "body": snippet,
+        "author": None,
+        "context": None,
+        "url": None,
+        "metadata": {
+            "evidence_id": evidence_id or None,
+            "matched_snippet": item.get("matched_snippet"),
+            "score": item.get("score"),
+        },
+        "created_at": item.get("created_at"),
+        "truncated": len(snippet) >= _RPC_SNIPPET_LIMIT,
+    }
+
+
+def _run_rpc_engine(
+    args: argparse.Namespace,
+    *,
+    user_kinds: list[str] | None,
+    endpoint: str,
+    anon_key: str,
+) -> int:
+    """``--engine rpc``: one call to ``hivemind_public_search``.
+
+    The RPC keeps ``surface_missing`` (42P01 / PGRST202), ``timeout`` (57014 /
+    504 / read timeout) and a genuine ``0``-hit distinct; only ``ok`` prints a
+    (possibly empty) result set.  Failures exit non-zero with the ``kind`` in
+    the JSON envelope — a timeout is never reported as an empty result.
+    """
+
+    unsupported = [flag for attr, flag in _RPC_UNSUPPORTED if getattr(args, attr)]
+    if unsupported:
+        output_json(
+            {
+                "error": (
+                    "the public-search RPC does not support "
+                    + ", ".join(unsupported)
+                    + "; use --engine raw (the default)"
+                )
+            },
+            args.out,
+        )
+        return 2
+
+    limit = max(1, args.limit)
+    result = public_rpc.public_search(
+        args.query,
+        limit=limit,
+        kinds=_rpc_kinds(user_kinds),
+        channels=[args.channel] if args.channel else None,
+        since=args.since,
+        endpoint=endpoint,
+        anon_key=anon_key,
+    )
+    if not result.ok:
+        output_json(result.to_envelope(), args.out)
+        return 2
+
+    hits = [_rpc_hit(item) for item in result.results]
+    if user_kinds is not None:
+        hits = [hit for hit in hits if _rpc_hit_kind_wanted(hit["kind"], user_kinds)]
+    if args.sort == "recent":
+        hits.sort(key=lambda hit: str(hit.get("created_at") or ""), reverse=True)
+    offset = max(0, args.offset)
+    page = hits[offset : offset + limit]
+
+    envelope = result.to_envelope()
+    envelope["results"] = page
+    envelope["count"] = len(page)
+    envelope["total"] = len(hits)
+    envelope["has_more"] = offset + len(page) < len(hits)
+    _annotate_paging(envelope, limit, offset)
+    output_json(envelope, args.out)
+    return 0
+
+
+
+# ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
 
@@ -949,6 +1086,18 @@ def build_parser() -> argparse.ArgumentParser:
         help="Order results by relevance (default: score, then recency) or by recency (created_at desc, then score).",
     )
     parser.add_argument(
+        "--engine",
+        choices=("raw", "rpc"),
+        default="raw",
+        help=(
+            "Search engine. 'raw' (default) is the parallel per-scope raw-table merge "
+            "described in the module docstring; 'rpc' is the anon-granted "
+            "hivemind_public_search RPC (schema/041), which reports surface_missing "
+            "(42P01/PGRST202), timeout (57014/504) and a genuine 0-hit distinctly. "
+            "The RPC path ignores --sources/--author/--thread/--until."
+        ),
+    )
+    parser.add_argument(
         "--out", help="Write JSON output to this file instead of stdout."
     )
     return parser
@@ -962,6 +1111,10 @@ def main(argv: list[str] | None = None) -> int:
 
     user_kinds = [k.strip() for k in args.kinds.split(",")] if args.kinds else None
     user_sources = [s.strip() for s in args.sources.split(",")] if args.sources else None
+    if args.engine == "rpc":
+        return _run_rpc_engine(
+            args, user_kinds=user_kinds, endpoint=endpoint, anon_key=anon_key
+        )
 
     want_messages = user_kinds is None or "message" in user_kinds
     want_resources = user_kinds is None or any(k != "message" for k in user_kinds)
