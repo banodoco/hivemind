@@ -26,6 +26,26 @@ For a resumable channel JSONL export with lossless Discord IDs, see the
 [Discord channel export guide](docs/guides/discord-channel-export.md). The
 public feed is not a channel-specific access grant.
 
+### Public search RPC (`hivemind_public_search`)
+
+`schema/041_hivemind_public_search.sql` adds the anon-granted,
+snippet-only wrapper over `hivemind_lexical_candidates` requested by
+issue #3. It hydrates only after the row limit, emits a 280-char snippet
+(never a `payload`), clamps `limit` to 20, and reports a missing schema
+(`42P01`) and a timeout (`57014`) *differently* from a genuine 0-hit — which
+stays a plain `{"results": []}`.
+
+```bash
+python3 executors/search/public_rpc.py --query "wan animate workflow" --limit 10
+python3 executors/search/run.py --query "wan animate workflow" --engine rpc   # same RPC, executor hit shape
+```
+
+The RPC path is opt-in (`--engine rpc`); the default `--engine raw` is the
+parallel raw-table merge above and is unchanged. Merging the migration does
+**not** deploy it: applying `schema/041` to the live Supabase project is a
+separate ops step, and until then `POST /rest/v1/rpc/hivemind_public_search`
+reports `surface_missing` (`PGRST202`).
+
 ## Write
 
 Every write goes through `POST /functions/v1/contribute` with
